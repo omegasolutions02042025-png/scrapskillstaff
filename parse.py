@@ -26,9 +26,17 @@ def init_database():
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS processed_vacancies (
             vacancy_id TEXT PRIMARY KEY,
+            is_active BOOLEAN DEFAULT 1,
             processed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
+    
+    # Добавляем колонку is_active если её нет (для миграции существующей БД)
+    try:
+        cursor.execute("ALTER TABLE processed_vacancies ADD COLUMN is_active BOOLEAN DEFAULT 1")
+    except sqlite3.OperationalError:
+        pass  # Колонка уже существует
+        
     conn.commit()
     conn.close()
 
@@ -42,12 +50,46 @@ def is_vacancy_processed(vacancy_id):
     return result is not None
 
 def mark_vacancy_processed(vacancy_id):
-    """Отмечает вакансию как обработанную"""
+    """Отмечает вакансию как обработанную и активную"""
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    cursor.execute("INSERT OR IGNORE INTO processed_vacancies (vacancy_id) VALUES (?)", (vacancy_id,))
+    cursor.execute("""
+        INSERT OR REPLACE INTO processed_vacancies (vacancy_id, is_active, processed_at) 
+        VALUES (?, 1, CURRENT_TIMESTAMP)
+    """, (vacancy_id,))
     conn.commit()
     conn.close()
+
+def get_active_vacancies():
+    """Возвращает список активных вакансий"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("SELECT vacancy_id FROM processed_vacancies WHERE is_active = 1")
+    vacancies = [row[0] for row in cursor.fetchall()]
+    conn.close()
+    return vacancies
+
+def mark_vacancy_inactive(vacancy_id):
+    """Помечает вакансию как неактивную"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("UPDATE processed_vacancies SET is_active = 0 WHERE vacancy_id = ?", (vacancy_id,))
+    conn.commit()
+    conn.close()
+
+async def delete_vacancy_from_api(vacancy_id):
+    """Удаляет вакансию через API"""
+    url = f"https://omegahire.tech/vacancy/{vacancy_id}?delete_password=Omega2025!"
+    try:
+        print(f"  → Удаляю вакансию {vacancy_id} из API...")
+        async with aiohttp.ClientSession() as session:
+            async with session.delete(url) as response:
+                status_code = response.status
+                print(f"  ✓ Статус удаления: {status_code}")
+                return status_code == 200
+    except Exception as e:
+        print(f"  ⚠ Ошибка при удалении вакансии {vacancy_id}: {e}")
+        return False
 
 async def send_telegram_notification(message):
     """Отправляет уведомление в Telegram"""
@@ -487,6 +529,29 @@ async def parse_actual_requests():
             
             links = sorted(list(all_links))
             
+            # Получаем список ID текущих вакансий с сайта
+            current_vacancy_ids = set()
+            for link in links:
+                req_id = link.strip('/').split('/')[-1] if link.strip('/') else None
+                if req_id:
+                    current_vacancy_ids.add(req_id)
+            
+            # Проверяем активные вакансии в БД, которых нет на сайте
+            active_db_vacancies = get_active_vacancies()
+            vacancies_to_delete = [vid for vid in active_db_vacancies if vid not in current_vacancy_ids]
+            
+            if vacancies_to_delete:
+                print(f"\n⚠ Найдено {len(vacancies_to_delete)} вакансий для удаления (отсутствуют на сайте)")
+                deleted_count = 0
+                
+                for vid in vacancies_to_delete:
+                    if await delete_vacancy_from_api(vid):
+                        mark_vacancy_inactive(vid)
+                        deleted_count += 1
+                        print(f"  ✓ Вакансия {vid} помечена как неактивная в БД")
+                
+                print(f"✓ Удалено вакансий: {deleted_count}")
+            
             if not links:
                 print("\n⚠ Не найдено ссылок на конкретные запросы.")
                 await context.close()
@@ -505,6 +570,8 @@ async def parse_actual_requests():
                 
                 # Проверяем, обработана ли уже эта вакансия
                 if request_id and is_vacancy_processed(request_id):
+                    # Если вакансия уже есть в БД, убеждаемся что она активна
+                    mark_vacancy_processed(request_id)
                     print(f"  ⚠ Вакансия {request_id} уже обработана, пропускаю...")
                     continue
                 
@@ -527,7 +594,7 @@ async def parse_actual_requests():
                         success = await process_and_send_vacancy(request_data)
                         if success:
                             successful_sends += 1
-                            # Отмечаем вакансию как обработанную
+                            # Отмечаем вакансию как обработанную и активную
                             if request_id:
                                 mark_vacancy_processed(request_id)
                                 print(f"  ✓ Вакансия {request_id} отмечена как обработанная")
